@@ -521,7 +521,7 @@ def _process_new_updates_with_tracking(updates):
                             pass
                         continue
                     # أي زر غير أزرار الأوضاع يلغي أوضاع الانتظار (بلاغ/بحث)
-                    if data not in ("menu_search", "menu_report", "menu_bypass"):
+                    if data not in ("menu_search", "menu_report", "menu_bypass") and not data.startswith("xo_"):
                         clear_modes(uid)
         except Exception as e:
             print(f"خطأ في التحقق من الاشتراك: {e}")
@@ -795,6 +795,172 @@ def handle_bypass_request(message, uid):
     )
 
 
+# ─────────────────────────────────────────────
+# لعبة اكس او (في القروبات فقط)
+# اللي يكتب «اكس او» هو X ويبدأ دائماً، وأول واحد يضغط «انضم» هو O
+# ─────────────────────────────────────────────
+XO_TRIGGERS = {"اكس او", "اكسو", "xo", "x o"}
+XO_EMPTY = "⬜"
+XO_X = "X"
+XO_O = "O"
+XO_LINES = [
+    (0, 1, 2), (3, 4, 5), (6, 7, 8),
+    (0, 3, 6), (1, 4, 7), (2, 5, 8),
+    (0, 4, 8), (2, 4, 6),
+]
+XO_TTL = 30 * 60  # أي لعبة تتنسى بعد 30 دقيقة
+xo_games = {}  # (chat_id, message_id) -> بيانات اللعبة
+_xo_lock = threading.Lock()
+
+
+def _xo_norm(text):
+    text = (text or "").strip().lower()
+    for ch in "إأآ":
+        text = text.replace(ch, "ا")
+    return re.sub(r"\s+", " ", text)
+
+
+def _xo_player(user):
+    name = " ".join(filter(None, [user.first_name, getattr(user, "last_name", None)]))
+    return {"id": user.id, "name": name or "لاعب"}
+
+
+def _xo_mention(player):
+    return f'<a href="tg://user?id={player["id"]}">{html.escape(player["name"])}</a>'
+
+
+def _xo_winner(board):
+    for a, b, c in XO_LINES:
+        if board[a] and board[a] == board[b] == board[c]:
+            return board[a]
+    return None
+
+
+def xo_markup(game, finished=False):
+    markup = InlineKeyboardMarkup()
+    if game["o"] is None:
+        markup.add(InlineKeyboardButton("🎮 انضم للعبة", callback_data="xo_join"))
+        return markup
+    for r in range(3):
+        markup.row(
+            *[
+                InlineKeyboardButton(
+                    game["board"][i] or XO_EMPTY,
+                    callback_data="xo_done" if finished else f"xo_{i}",
+                )
+                for i in range(r * 3, r * 3 + 3)
+            ]
+        )
+    return markup
+
+
+def xo_text(game, result=None):
+    head = "🎮 <b>اكس او</b>\n\n"
+    if game["o"] is None:
+        return head + f"{XO_X}: {_xo_mention(game['x'])}\n\n⏳ ننتظر لاعب ثاني، اضغط «انضم للعبة»."
+    players = f"{XO_X}: {_xo_mention(game['x'])}\n{XO_O}: {_xo_mention(game['o'])}\n\n"
+    if result:
+        return head + players + result
+    turn = game["x"] if game["turn"] == XO_X else game["o"]
+    return head + players + f"🎯 الدور على: {_xo_mention(turn)} ({game['turn']})"
+
+
+def xo_start(message, uid):
+    game = {
+        "x": _xo_player(message.from_user),
+        "o": None,
+        "board": [None] * 9,
+        "turn": XO_X,
+        "time": time.time(),
+    }
+    sent = bot.send_message(
+        message.chat.id,
+        xo_text(game),
+        parse_mode="HTML",
+        reply_markup=xo_markup(game),
+    )
+    with _xo_lock:
+        now = time.time()
+        for k in [k for k, g in xo_games.items() if now - g["time"] > XO_TTL]:
+            xo_games.pop(k, None)
+        xo_games[(message.chat.id, sent.message_id)] = game
+
+
+@bot.callback_query_handler(func=lambda call: (call.data or "").startswith("xo_"))
+def handle_xo(call):
+    chat_id = call.message.chat.id
+    mid = call.message.message_id
+    user = call.from_user
+    uid = user.id
+    data = call.data or ""
+
+    alert = None
+    new_text = None
+    new_markup = None
+
+    with _xo_lock:
+        game = xo_games.get((chat_id, mid))
+        if data == "xo_done" or game is None:
+            alert = "انتهت هذي اللعبة."
+        elif data == "xo_join":
+            if game["o"] is not None:
+                alert = "اللعبة ممتلئة."
+            elif uid == game["x"]["id"]:
+                alert = "أنت صاحب اللعبة، انتظر لاعب ثاني."
+            else:
+                game["o"] = _xo_player(user)
+                new_text, new_markup = xo_text(game), xo_markup(game)
+        else:
+            try:
+                idx = int(data[3:])
+                assert 0 <= idx <= 8
+            except Exception:
+                idx = None
+            if idx is None:
+                alert = "زر غير صالح."
+            elif game["o"] is None:
+                alert = "انتظر انضمام لاعب ثاني."
+            elif uid not in (game["x"]["id"], game["o"]["id"]):
+                alert = "أنت لست من لاعبي هذي اللعبة."
+            else:
+                current = game["x"] if game["turn"] == XO_X else game["o"]
+                if uid != current["id"]:
+                    alert = "مو دورك."
+                elif game["board"][idx]:
+                    alert = "هذا المربع محجوز."
+                else:
+                    game["board"][idx] = game["turn"]
+                    win = _xo_winner(game["board"])
+                    if win:
+                        winner = game["x"] if win == XO_X else game["o"]
+                        new_text = xo_text(game, f"🏆 الفائز: {_xo_mention(winner)} ({win})")
+                        new_markup = xo_markup(game, finished=True)
+                        xo_games.pop((chat_id, mid), None)
+                    elif all(game["board"]):
+                        new_text = xo_text(game, "🤝 تعادل!")
+                        new_markup = xo_markup(game, finished=True)
+                        xo_games.pop((chat_id, mid), None)
+                    else:
+                        game["turn"] = XO_O if game["turn"] == XO_X else XO_X
+                        new_text, new_markup = xo_text(game), xo_markup(game)
+
+    if new_text:
+        try:
+            bot.edit_message_text(
+                new_text,
+                chat_id=chat_id,
+                message_id=mid,
+                parse_mode="HTML",
+                reply_markup=new_markup,
+            )
+        except Exception as e:
+            print(f"تعذر تحديث لعبة اكس او: {e}")
+    try:
+        bot.answer_callback_query(call.id, alert) if alert else bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+
+
 @bot.message_handler(commands=["start"])
 def send_welcome(message):
     uid = message.from_user.id if message.from_user else message.chat.id
@@ -839,6 +1005,14 @@ def search_scriptblox(message):
     # وضع البلاغ: أي رسالة يرسلها المستخدم تذهب للإدارة
     if message.chat.type == "private" and mode_active(report_mode, uid):
         forward_report(message)
+        return
+
+    # لعبة اكس او: في القروبات فقط
+    if _xo_norm(query) in XO_TRIGGERS:
+        if message.chat.type in ("group", "supergroup"):
+            xo_start(message, uid)
+        else:
+            bot.reply_to(message, "🎮 لعبة اكس او تشتغل في القروبات فقط.")
         return
 
     # كلمة "سكربتات" تفتح قائمة السكربتات مباشرة (نفس زر 📂 سكربتات)
